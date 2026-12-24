@@ -5,7 +5,7 @@ from benchmarks import score
 
 from .graph import Node, Workflow, encode
 from .operators import SOURCES
-from .runtime import execute
+from .runtime import charges, execute
 
 
 GUIDANCE = (
@@ -197,7 +197,7 @@ class Evolution:
         baseline = score(dataset, trace.answer, example.reference)
         solved = baseline > self.success_threshold
         await asyncio.to_thread(
-            library.record, result.selected, baseline, trace.latency, result.vector, solved
+            library.record, result.selected, baseline, trace.latency, result.vector, solved, **charges(trace)
         )
         if result.fallback:
             fallback_score = score(dataset, result.fallback.answer, example.reference)
@@ -209,6 +209,7 @@ class Evolution:
                 result.fallback.latency,
                 result.vector,
                 fallback_score > self.success_threshold,
+                **charges(result.fallback),
             )
         if solved:
             if not self.prune:
@@ -241,6 +242,7 @@ class Evolution:
         vector = await asyncio.to_thread(self.engine.encoder, description)
         wid = await asyncio.to_thread(library.insert, workflow, vector)
         await asyncio.to_thread(
-            library.record, wid, value, candidate.latency, result.vector, value > self.success_threshold
+            library.record, wid, value, candidate.latency, result.vector, value > self.success_threshold,
+            **charges(candidate),
         )
         return wid

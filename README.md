@@ -18,7 +18,7 @@ Some math problems can be solved by reasoning in plain text. Others are easier t
 
 ## 🔍 Method Overview
 
-**Online reuse.** Weave retrieves up to five workflows for a query. Among those within two percentage points of the best historical score, it selects the one with the lowest average latency. The scheduler uses the remaining workflow depth and the residency of agent prefixes in the KV cache to decide which ready nodes to run next.
+**Online reuse.** In Native mode, Weave retrieves up to five workflows for a query. Among those within two percentage points of the best historical score, it selects the one with the lowest average latency. The scheduler uses the remaining workflow depth and the residency of agent prefixes in the KV cache to decide which ready nodes to run next.
 
 **Offline evolution.** On validation examples, Weave prunes successful workflows to keep the steps needed for the answer. When a workflow fails, the optimizer proposes a revision. Weave admits the revision only if it improves the score on that example.
 
@@ -28,7 +28,85 @@ Some math problems can be solved by reasoning in plain text. Others are easier t
 
 ## 🚀 Quick Start
 
-### Installation
+Weave supports three deployment modes. Native is the default and runs the full system described in the paper.
+
+| Mode | LLM backend | Workflow storage | Who it's for |
+| --- | --- | --- | --- |
+| [Lite](#lite-setup) | Chat Completions API | SQLite | Anyone who wants to try Weave without setting up Neo4j |
+| [Standard](#standard-setup) | Chat Completions API | Neo4j | Researchers who prefer to use Weave through an LLM API |
+| [Native](#native-setup-full-version) | vLLM | Neo4j | Researchers with GPU access who want to run the full Weave system |
+
+### Standard setup
+
+Standard pairs an OpenAI-compatible Chat Completions API with Neo4j. You can build, retrieve and evolve workflows without a local GPU. Weave runs the embedding model on CPU and schedules ready nodes by remaining workflow depth. Both API modes skip the Agent Prefix Probe and KV-cache admission control.
+
+#### Install Weave and connect to Neo4j
+
+Use Python 3.10 or later. Start Neo4j with vector index support and use a database account that can create constraints and indexes. From the repository root, run the following in Bash.
+
+```bash
+python -m pip install -e .
+export NEO4J_URI=bolt://127.0.0.1:7687
+export NEO4J_USER=neo4j
+read -rsp "Neo4j password: " NEO4J_PASSWORD
+export NEO4J_PASSWORD
+```
+
+#### Run your first query
+
+Set the API base URL, including the version path, and choose a model. The provider receives the prompt and task context. This example initializes a GSM8K library in the `demo` namespace and allows one API request. You can run it before downloading the dataset.
+
+```bash
+export WEAVE_BASE_URL="https://your-provider.example/v1"
+export WEAVE_MODEL="your-model"
+read -rsp "API key: " WEAVE_API_KEY
+export WEAVE_API_KEY
+
+weave init GSM8K --mode standard --namespace demo
+weave query GSM8K "A box holds 6 rows of 7 pens. How many pens are there?" --mode standard --namespace demo --max-requests 1
+```
+
+#### Build and evaluate a workflow library
+
+Download [GSM8K](#datasets) and keep the same namespace. The following example builds on two validation questions and evaluates on two test questions. Each command has its own limit of 12 HTTP attempts and an estimated budget of $0.50.
+
+Save your provider's prices in `$HOME/weave-prices.json`. Replace the example model names and rates below with your own. Rates are in USD per million tokens. If you omit `cached_input`, Weave uses the input rate.
+
+```json
+{
+  "your-model": {"input": 1.0, "cached_input": 0.5, "output": 3.0},
+  "your-optimizer": {"input": 2.0, "output": 6.0}
+}
+```
+
+```bash
+export WEAVE_PRICING="$HOME/weave-prices.json"
+weave build GSM8K --mode standard --namespace demo --limit 2 --rounds 1 --max-requests 12 --budget-usd 0.50
+weave evaluate GSM8K --mode standard --namespace demo --limit 2 --max-requests 12 --budget-usd 0.50
+```
+
+Append `--validator` to the evaluation command to run **Weave-V**. Validation retries count toward the same limits.
+
+**Workflow selection.** Among workflows within two percentage points of the best historical score, API modes prefer the lowest mean execution cost. If execution prices or comparable cost histories are missing, Weave warns and uses latency for the group. You can omit pricing when running without `--budget-usd`.
+
+<details>
+<summary>API models, spending limits and throughput</summary>
+
+- **Models.** The optimizer uses the execution model by default. Set `WEAVE_OPTIMIZER_MODEL` to use another model at the same endpoint for workflow proposals. Weave tracks optimizer costs separately and includes them in the command budget. When reusing a workflow with a different execution model, Weave warns you. Use a new `--namespace` to keep histories separate or run `calibrate` to replace validation measurements.
+- **Output formats.** For providers without JSON Schema support, use `--structured-output json` or `--structured-output prompt`. Weave checks proposed extensions locally. For tool calls, Weave keeps the first complete action. The provider may bill for text generated after its end marker.
+- **Request limits.** Each API command allows 20 HTTP attempts by default, including proposals and retries. A workflow can make several requests. Check the sample size before increasing `--max-requests`. Calibration runs every active workflow on every validation item.
+- **Spending limits.** `--budget-usd` requires prices for every model the command may call. Weave reserves estimated input and maximum output costs before each request and reconciles them with reported usage. Missing usage stops a budgeted run. In-flight requests can still incur charges. Set a provider spending limit for a hard cap.
+- **Throughput.** API concurrency defaults to 8. Adjust `--max-inflight`, `--rpm` and `--tpm` to match your endpoint. The optional minute limits count attempts and estimated tokens. `--qps` controls evaluation task arrivals. `--api-retries` defaults to 2 for connection failures and HTTP 429 responses. Weave reports client limits, token usage, estimated cost and observed concurrency. Client rates include provider delays and throttling. Use Native for serving throughput measurements.
+
+</details>
+
+### Lite setup
+
+**Lite is a reduced version of Weave.** To try it without Neo4j, install Weave, skip the Neo4j configuration and replace `--mode standard` with `--mode lite` in the commands above, starting with `init`. Lite stores complete workflows in SQLite and scans their embeddings for retrieval. It has a separate library from Neo4j and omits shared graph storage and the vector index. The default file is `~/.weave/workflows.sqlite3`. Use `--sqlite-path` to choose another file.
+
+### Native Setup (Full Version)
+
+Follow this section directly to run the full version of Weave described in our paper. No API configuration is required.
 
 Use Python 3.10 or later on Linux with an NVIDIA GPU. From the repository root, run
 

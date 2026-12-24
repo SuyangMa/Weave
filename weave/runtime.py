@@ -2,6 +2,7 @@ import asyncio
 from dataclasses import dataclass
 from time import perf_counter
 
+from .api import Usage, current_usage
 from .graph import Workflow
 from .library import select
 from .operators import InvalidOutput
@@ -13,10 +14,15 @@ class Trace:
     outputs: dict
     latency: float
     error: str = ""
+    cost: float | None = None
 
     @property
     def answer(self):
         return self.outputs.get(self.workflow.roots[0], "")
+
+
+def charges(trace):
+    return {"cost": trace.cost} if isinstance(trace.cost, (float, int)) else {}
 
 
 @dataclass
@@ -42,8 +48,13 @@ async def execute(workflow, query, operators):
         outputs[key] = await operators.run(node, workflow.depth[key], query, inputs)
         return outputs[key]
 
-    for key, node in workflow.nodes.items():
-        tasks[key] = asyncio.create_task(run(key, node))
+    usage = Usage()
+    token = current_usage.set(usage)
+    try:
+        for key, node in workflow.nodes.items():
+            tasks[key] = asyncio.create_task(run(key, node))
+    finally:
+        current_usage.reset(token)
 
     error = ""
     try:
@@ -54,7 +65,7 @@ async def execute(workflow, query, operators):
         for task in tasks.values():
             task.cancel()
         await asyncio.gather(*tasks.values(), return_exceptions=True)
-    return Trace(workflow, outputs, perf_counter() - start, error)
+    return Trace(workflow, outputs, perf_counter() - start, error, usage.cost)
 
 
 class Engine:
@@ -70,10 +81,15 @@ class Engine:
         candidate = initial
         if candidate is None:
             choices = await asyncio.to_thread(self.library.search, vector, 5, self.min_similarity)
-            candidate = select(choices) or await asyncio.to_thread(self.library.default)
+            profile = getattr(self.library, "profile", None)
+            candidate = select(choices, profile if isinstance(profile, str) else None)
+            candidate = candidate or await asyncio.to_thread(self.library.default)
+        model = getattr(self.library, "model", None)
+        candidate.check_model(model)
         trace = await execute(candidate.workflow, query, self.operators)
         fallback = None
         if trace.error and not candidate.default:
             default = await asyncio.to_thread(self.library.default)
+            default.check_model(model)
             fallback = await execute(default.workflow, query, self.operators)
         return Result(candidate.id, vector, trace, perf_counter() - start, fallback)

@@ -4,6 +4,7 @@ import json
 import math
 import threading
 import time
+import warnings
 from collections import Counter
 from dataclasses import dataclass
 
@@ -29,15 +30,35 @@ class Candidate:
     avg_score: float | None
     avg_latency: float | None
     default: bool = False
+    avg_cost: float | None = None
+    profile: str | None = None
+    model: str | None = None
+    optimizer_model: str | None = None
+
+    def check_model(self, model):
+        if not isinstance(model, str):
+            return
+        if not self.model:
+            warnings.warn(f"Workflow {self.id} has no recorded source model. Reusing it with {model}.")
+        elif self.model != model:
+            warnings.warn(
+                f"Workflow {self.id} was designed for {self.model} (optimizer: {self.optimizer_model or self.model}). "
+                f"It may not suit {model}. Consider recalibrating or using a separate namespace."
+            )
 
 
-def select(candidates):
+def select(candidates, profile=None):
     scored = [c for c in candidates if c.avg_score is not None]
     if not scored:
         return candidates[0] if candidates else None
     floor = max(c.avg_score for c in scored) - 0.02
+    eligible = [c for c in scored if c.avg_score >= floor]
+    if profile and len(eligible) > 1:
+        if all(c.profile == profile and c.avg_cost is not None for c in eligible):
+            return min(eligible, key=lambda c: (c.avg_cost, -c.avg_score))
+        warnings.warn("Incomplete or incompatible cost history. Using latency for this candidate group.")
     return min(
-        (c for c in scored if c.avg_score >= floor),
+        eligible,
         key=lambda c: (float("inf") if c.avg_latency is None else c.avg_latency, -c.avg_score),
     )
 
@@ -99,6 +120,7 @@ def victims(rows, count):
 
 class Library:
     def __init__(self, driver, dataset, database="neo4j", max_active=10000, reserve=0, headroom=None):
+        self.model = self.optimizer_model = self.profile = None
         self.driver = driver
         self._write_lock = threading.Lock()
         self.dataset = dataset
@@ -171,7 +193,8 @@ class Library:
             tx.run(
                 """MERGE (w:WeaveWorkflow {id:$id})
                    ON CREATE SET w:Workflow, w.dataset=$dataset, w.vector=$vector,
-                       w.hits=0, w.trials=0, w.last_used=$now, w.pinned=$pinned, w.bytes=$size
+                       w.hits=0, w.trials=0, w.last_used=$now, w.pinned=$pinned, w.bytes=$size,
+                       w.model=$model, w.optimizer_model=$optimizer_model
                    SET w:WeaveActive, w.status='T'
                    SET w.fallback_only=$fallback_only
                    WITH w OPTIONAL MATCH (w)-[old:ROOT]->() DELETE old
@@ -185,6 +208,8 @@ class Library:
                 pinned=default,
                 fallback_only=fallback_only,
                 size=estimate,
+                model=self.model,
+                optimizer_model=self.optimizer_model,
                 roots=list(workflow.roots),
             ).consume()
             count = tx.run(
@@ -200,7 +225,7 @@ class Library:
     def _load(tx, wid, similarity=0.0):
         meta = tx.run(
             """MATCH (w:WeaveActive {id:$id})-[r:ROOT]->(n:WeaveOp)
-               WITH w,r,n ORDER BY r.position RETURN w{.avg_score,.avg_latency,.pinned} AS meta,
+               WITH w,r,n ORDER BY r.position RETURN w{.avg_score,.avg_latency,.pinned,.avg_cost,.profile,.model,.optimizer_model} AS meta,
                        collect(n.hash) AS roots, collect(n) AS outputs""",
             id=wid,
         ).single()
@@ -231,6 +256,7 @@ class Library:
             w.get("avg_score"),
             w.get("avg_latency"),
             w["pinned"],
+            w.get("avg_cost"), w.get("profile"), w.get("model"), w.get("optimizer_model"),
         )
 
     def default(self):
@@ -317,9 +343,10 @@ class Library:
                 """UNWIND $rows AS r
                    MATCH (w:WeaveActive {id:r.id, dataset:$dataset})
                    SET w.trials=r.trials, w.hits=r.hits, w.avg_score=r.score,
-                       w.avg_latency=r.latency, w.vector=coalesce(r.vector,w.vector)
+                       w.avg_cost=r.cost, w.profile=$profile, w.avg_latency=r.latency, w.vector=coalesce(r.vector,w.vector)
                    RETURN count(w) AS updated""",
                 dataset=self.dataset,
+                profile=self.profile,
                 rows=[dict(id=wid, **stats) for wid, stats in history.items()],
             ).single()
             if result["updated"] != len(history):
@@ -334,14 +361,17 @@ class Library:
 
         self._run(True, write)
 
-    def record(self, wid, score, latency, vector, success):
+    def record(self, wid, score, latency, vector, success, cost=None):
         def update(tx):
             tx.run(
                 """MATCH (w:WeaveActive {id:$id, dataset:$dataset})
                    SET w.trials=w.trials+1, w.last_used=$now
                    WITH w, toFloat(w.trials) AS t, toFloat(w.hits) AS k
                    SET w.avg_score=(coalesce(w.avg_score,0)*(t-1)+$score)/t,
-                       w.avg_latency=(coalesce(w.avg_latency,0)*(t-1)+$latency)/t
+                       w.avg_latency=(coalesce(w.avg_latency,0)*(t-1)+$latency)/t,
+                       w.avg_cost=CASE WHEN t=1 THEN $cost WHEN w.profile=$profile
+                           THEN (w.avg_cost*(t-1)+$cost)/t ELSE null END
+                   SET w.profile=$profile
                    FOREACH (_ IN CASE WHEN $success THEN [1] ELSE [] END |
                        SET w.vector=[i IN range(0,383) | (k*w.vector[i]+$vector[i])/(k+1)],
                            w.hits=w.hits+1)""",
@@ -351,6 +381,8 @@ class Library:
                 latency=latency,
                 vector=vector,
                 success=success,
+                cost=cost,
+                profile=self.profile,
                 now=time.time(),
             ).consume()
 

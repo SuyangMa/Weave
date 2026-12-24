@@ -1,4 +1,5 @@
 import asyncio
+from contextvars import copy_context
 from dataclasses import dataclass, field
 from itertools import count
 
@@ -32,6 +33,7 @@ class Ready:
     prefix: str
     run: object
     result: asyncio.Future
+    context: object = field(default_factory=copy_context)
 
 
 class Scheduler:
@@ -108,7 +110,7 @@ class Scheduler:
             size = min(self.batch_size, self.max_inflight - len(self.running), len(self.queue))
             batch, self.queue = self.queue[:size], self.queue[size:]
             for item in batch:
-                task = asyncio.create_task(self._execute(item))
+                task = item.context.run(asyncio.create_task, self._execute(item))
                 item.result.add_done_callback(lambda result, t=task: t.cancel() if result.cancelled() else None)
                 self.running.add(task)
                 task.add_done_callback(self._done)

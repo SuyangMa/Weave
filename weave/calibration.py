@@ -15,6 +15,7 @@ class Trial:
     workflow: str
     score: float
     latency: float
+    cost: float | None = None
 
 
 def aggregate(workflow_ids, vectors, trials, threshold=0.6):
@@ -32,6 +33,8 @@ def aggregate(workflow_ids, vectors, trials, threshold=0.6):
             raise ValueError("Duplicate validation trial")
         if not 0 <= trial.score <= 1 or not math.isfinite(trial.latency) or trial.latency < 0:
             raise ValueError("Invalid score or latency")
+        if trial.cost is not None and (not math.isfinite(trial.cost) or trial.cost < 0):
+            raise ValueError("Invalid cost")
         records[trial.index] = trial
     result = {}
     for wid, records in grouped.items():
@@ -39,7 +42,9 @@ def aggregate(workflow_ids, vectors, trials, threshold=0.6):
             raise ValueError(f"Incomplete validation history for {wid}")
         hits = [v for i, v in enumerate(vectors) if records[i].score > threshold]
         center = [statistics.fmean(axis) for axis in zip(*hits)] if hits else None
+        costs = [r.cost for r in records.values()]
         result[wid] = dict(
+            cost=None if None in costs else statistics.fmean(costs),
             trials=count,
             hits=len(hits),
             vector=center,
@@ -71,7 +76,7 @@ async def measure(dataset, candidates, rows, operators, workers, seed, report):
             for candidate in order:
                 trace = await execute(candidate.workflow, item.query, operators)
                 value = score(dataset, trace.answer, item.reference)
-                trial = Trial(i, candidate.id, value, trace.latency)
+                trial = Trial(i, candidate.id, value, trace.latency, getattr(trace, "cost", None))
                 report(trial)
                 trials.append(trial)
 

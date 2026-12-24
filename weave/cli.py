@@ -6,19 +6,21 @@ import os
 import random
 import shutil
 import statistics
+from contextlib import asynccontextmanager, closing
 from pathlib import Path
 from time import perf_counter
 
 from benchmarks import DATASETS, Query, examples, score
 from workspace import operators as dataset_operators
 
+from .api import API, UsageLimit
 from .backend import Encoder, VLLM
 from .calibration import Trial, aggregate, measure
 from .coverage import fit_coverage
 from .evolution import Evolution
 from .library import Library
 from .operators import Operators, Registry
-from .runtime import Engine
+from .runtime import Engine, charges
 from .scheduler import DEFAULT_MAX_INFLIGHT, Scheduler
 
 
@@ -35,11 +37,25 @@ def arguments():
     parser.add_argument("--initial")
     parser.add_argument("--agents", default=os.getenv("VLLM_AGENT_PREFIX_CONFIG"))
     parser.add_argument("--encoder", default="sentence-transformers/all-MiniLM-L6-v2")
-    parser.add_argument("--model", default="meta-llama/Llama-3.1-8B-Instruct")
+    parser.add_argument("--model")
+    parser.add_argument("--mode", choices=["lite", "standard", "native"])
+    parser.add_argument("--backend", choices=["api", "vllm"])
+    parser.add_argument("--storage", choices=["sqlite", "neo4j"])
+    parser.add_argument("--sqlite-path", type=Path, default=Path.home() / ".weave" / "workflows.sqlite3")
+    api = parser.add_argument_group("OpenAI-compatible API")
+    api.add_argument("--base-url", default=os.getenv("WEAVE_BASE_URL"))
+    api.add_argument("--optimizer-model", default=os.getenv("WEAVE_OPTIMIZER_MODEL"))
+    api.add_argument("--pricing", type=Path, default=os.getenv("WEAVE_PRICING"))
+    api.add_argument("--max-requests", type=int, default=20, help="HTTP attempt limit across the command")
+    api.add_argument("--budget-usd", type=float, help="Estimated spend limit across the command")
+    api.add_argument("--rpm", type=int, help="Request attempts per rolling minute")
+    api.add_argument("--tpm", type=int, help="Estimated tokens per rolling minute")
+    api.add_argument("--api-retries", type=int, default=2)
+    api.add_argument("--structured-output", choices=["schema", "json", "prompt"], default="schema")
     parser.add_argument("--url", default="http://127.0.0.1:8000")
     parser.add_argument("--probe-url", default="http://127.0.0.1:8101/metrics")
     parser.add_argument("--fcfs", action="store_true")
-    parser.add_argument("--max-inflight", type=int, default=DEFAULT_MAX_INFLIGHT,
+    parser.add_argument("--max-inflight", type=int,
                         help="Maximum number of outstanding workflow nodes")
     parser.add_argument("--validator", action="store_true")
     parser.add_argument("--max-tokens", type=int, default=2048)
@@ -63,6 +79,38 @@ def arguments():
     parser.add_argument("--no-prune", action="store_true")
     parser.add_argument("--success-threshold", type=float, default=0.6)
     args = parser.parse_args()
+    modes = {"lite": ("api", "sqlite"), "standard": ("api", "neo4j"), "native": ("vllm", "neo4j")}
+    if args.mode:
+        backend, storage = modes[args.mode]
+        if args.backend not in (None, backend) or args.storage not in (None, storage):
+            parser.error("--mode conflicts with --backend or --storage")
+        args.backend, args.storage = backend, storage
+    else:
+        args.backend = args.backend or os.getenv("WEAVE_BACKEND", "vllm")
+        args.storage = args.storage or os.getenv("WEAVE_STORAGE", "neo4j")
+        if (args.backend, args.storage) not in modes.values():
+            parser.error("Expected api/sqlite, api/neo4j or vllm/neo4j")
+    if args.storage == "sqlite" and args.reserve_bytes:
+        parser.error("--reserve-bytes requires Neo4j")
+    if args.backend == "api":
+        args.model = args.model or os.getenv("WEAVE_MODEL")
+        if args.command not in {"search", "delete", "compact"} and not args.model:
+            parser.error("Set WEAVE_MODEL or --model for API mode")
+        if args.command in {"query", "build", "evaluate", "calibrate"} and not args.base_url:
+            parser.error("Set WEAVE_BASE_URL or --base-url including the API version path")
+        if any(n is not None and n < 1 for n in (args.max_requests, args.rpm, args.tpm)):
+            parser.error("Request and token limits must be positive")
+        if args.budget_usd is not None and not 0 < args.budget_usd < float("inf"):
+            parser.error("--budget-usd must be finite and positive")
+        if not 0 <= args.api_retries <= 10:
+            parser.error("--api-retries must be between 0 and 10")
+    else:
+        args.model = args.model or "meta-llama/Llama-3.1-8B-Instruct"
+        args.optimizer_model = args.model
+    if args.max_inflight is None:
+        args.max_inflight = 8 if args.backend == "api" else DEFAULT_MAX_INFLIGHT
+    if args.max_tokens < 1:
+        parser.error("--max-tokens must be positive")
     if args.max_inflight < 1:
         parser.error("--max-inflight must be positive")
     if args.retry_max_tokens is not None:
@@ -141,7 +189,8 @@ async def complete_history(engine, evolution, rows, seen, workers, seed):
             value = await asyncio.to_thread(score, evolution.registry.dataset, result.trace.answer, item.reference)
             solved = value > evolution.success_threshold
             await asyncio.to_thread(
-                library.record, candidate.id, value, result.trace.latency, result.vector, solved
+                library.record, candidate.id, value, result.trace.latency, result.vector, solved,
+                **charges(result.trace),
             )
             trials.append((candidate.id, result.vector, solved))
             emit(phase="validation", index=i, workflow=candidate.id, score=value, latency=result.trace.latency)
@@ -220,13 +269,29 @@ async def evaluate(engine, dataset, rows, qps, run):
         )
         return result, value
 
+    failed = asyncio.Event()
+
+    def finished(task):
+        if not task.cancelled() and task.exception() is not None:
+            failed.set()
+
     jobs = []
     start = perf_counter()
     try:
         for index, item in enumerate(rows):
             arrival = start + index / qps
-            await asyncio.sleep(max(0, arrival - perf_counter()))
+            delay = arrival - perf_counter()
+            if delay > 0:
+                try:
+                    await asyncio.wait_for(failed.wait(), delay)
+                except asyncio.TimeoutError:
+                    pass
+            else:
+                await asyncio.sleep(0)
+            if failed.is_set():
+                break
             jobs.append(asyncio.create_task(one(index, item, arrival)))
+            jobs[-1].add_done_callback(finished)
         return summary(await asyncio.gather(*jobs))
     finally:
         for job in jobs:
@@ -234,7 +299,30 @@ async def evaluate(engine, dataset, rows, qps, run):
         await asyncio.gather(*jobs, return_exceptions=True)
 
 
+@asynccontextmanager
+async def inference(args, library):
+    if args.backend == "api":
+        backend = API(args)
+        library.profile = backend.profile
+        emit(api_limits=backend.config)
+    else:
+        backend = VLLM(
+            args.url, args.model, None if args.fcfs else args.probe_url, args.max_tokens,
+            max_inflight=args.max_inflight,
+        )
+    completed = False
+    try:
+        async with backend.client:
+            yield backend
+        completed = True
+    finally:
+        if args.backend == "api":
+            emit(completed=completed, api_usage=backend.report())
+
+
 async def run(args, library):
+    library.model = args.model
+    library.optimizer_model = args.optimizer_model or args.model
     action = args.command
     if action == "delete":
         return emit(deleted=library.delete(args.value))
@@ -262,6 +350,7 @@ async def run(args, library):
                 similarity=candidate.similarity,
                 avg_score=candidate.avg_score,
                 avg_latency=candidate.avg_latency,
+                avg_cost=candidate.avg_cost, model=candidate.model, optimizer_model=candidate.optimizer_model,
                 jsonl=candidate.workflow.jsonl(),
             )
         return
@@ -270,14 +359,13 @@ async def run(args, library):
         rows = list(itertools.islice(examples(args.data, args.dataset, action == "evaluate"), args.limit))
         if not rows:
             raise ValueError("Empty split")
-    backend = VLLM(
-        args.url, args.model, None if args.fcfs else args.probe_url, args.max_tokens, max_inflight=args.max_inflight
-    )
-    async with backend.client, Scheduler(
+    async with inference(args, library) as backend, Scheduler(
         backend.metrics, fcfs=args.fcfs, max_inflight=args.max_inflight
     ) as scheduler:
         operators = Operators(args.dataset, backend, scheduler, args.validator, args.retry_max_tokens)
         engine = Engine(library, encoder, operators, minimum)
+        if args.backend == "api" and action in {"build", "evaluate"}:
+            backend.check_size(len(rows) * (args.runs if action == "evaluate" else 1))
         if action == "query":
             result = await engine.run(Query(args.value))
             return emit(
@@ -289,6 +377,10 @@ async def run(args, library):
             )
         if action == "calibrate":
             candidates = library.active_candidates()
+            if args.backend == "api":
+                backend.check_size(len(rows) * len(candidates))
+            for candidate in candidates:
+                candidate.check_model(args.model)
             vectors = [encoder(item.query.text) for item in rows]
             trials = await measure(
                 args.dataset, candidates, rows, operators, args.build_workers, args.seed,
@@ -299,18 +391,19 @@ async def run(args, library):
             fallback = next(
                 (c for c in candidates if c.workflow.roots == default.workflow.roots), default
             )
-            cv = fit_coverage(history, fallback.id, vectors, trials, args.success_threshold)
+            cv = fit_coverage(history, fallback.id, vectors, trials, args.success_threshold, library.profile)
             if fallback.id not in history:
                 needed = [
                     i for i, pair in enumerate(zip(cv.baseline, cv.filtered)) if fallback.id in pair
                 ]
                 if needed:
+                    fallback.check_model(args.model)
                     extra = await measure(
                         args.dataset, [fallback], [rows[i] for i in needed], operators,
                         args.build_workers, args.seed, lambda trial: None,
                     )
                     for t in extra:
-                        trial = Trial(needed[t.index], t.workflow, t.score, t.latency)
+                        trial = Trial(needed[t.index], t.workflow, t.score, t.latency, t.cost)
                         trials.append(trial)
                         emit(phase="fallback", **vars(trial))
             result = cv.evaluate(trials)
@@ -324,7 +417,10 @@ async def run(args, library):
             )
         results = []
         for run_id in range(1, args.runs + 1):
+            start = perf_counter()
             stats = await evaluate(engine, args.dataset, rows, args.qps, run_id)
+            if args.backend == "api":
+                stats["client_tasks_per_s"] = len(rows) / (perf_counter() - start)
             results.append(stats)
             emit(run=run_id, **stats)
         if args.runs > 1:
@@ -333,8 +429,15 @@ async def run(args, library):
                 emit(metric=metric, mean=statistics.mean(values), stdev=statistics.stdev(values))
 
 
-def main():
-    args = arguments()
+def dispatch(args):
+    name = f"{args.namespace}.{args.dataset}" if args.namespace else args.dataset
+    if args.storage == "sqlite":
+        from .sqlite import SQLiteLibrary
+
+        args.sqlite_path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(SQLiteLibrary(args.sqlite_path, name, args.max_active)) as library:
+            return asyncio.run(run(args, library))
+
     from neo4j import GraphDatabase
 
     password = os.getenv("NEO4J_PASSWORD")
@@ -342,6 +445,12 @@ def main():
     uri = os.getenv("NEO4J_URI", "bolt://127.0.0.1:7687")
     headroom = (lambda: shutil.disk_usage(args.storage_path).free) if args.storage_path else None
     with GraphDatabase.driver(uri, auth=auth) as driver:
-        name = f"{args.namespace}.{args.dataset}" if args.namespace else args.dataset
         library = Library(driver, name, args.database, args.max_active, args.reserve_bytes, headroom)
         asyncio.run(run(args, library))
+
+
+def main():
+    try:
+        dispatch(arguments())
+    except UsageLimit as exc:
+        raise SystemExit(f"API run stopped: {exc}") from None
